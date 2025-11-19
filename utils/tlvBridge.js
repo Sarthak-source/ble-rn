@@ -11880,20 +11880,40 @@
   var code_convert = __toESM(require_code_convert());
   var parse_ack = __toESM(require_parse_ack());
   var parse_data_module = __toESM(require_parse_data());
-  window.import_base64_buf = base64_buf;
-  window.import_bytes_deal = bytes_deal;
-  window.import_code_convert = code_convert;
-  window.import_parse_ack = parse_ack;
-  window.base64_buf_1 = base64_buf;
-  window.bytes_deal_1 = bytes_deal;
-  window.code_convert_1 = code_convert;
-  window.parse_ack_1 = parse_ack;
-  for (const [key, fn] of Object.entries(parse_data_module)) {
-    window[key] = fn;
-  }
-  window.parse_ack = parse_ack.parse_ack_ex;
-  window.ledSdk = {
-    ...parse_data_module,
-    parse_ack_ex: parse_ack.parse_ack_ex
+  // React Native compatible exports
+  const tlvBridge = {
+    import_base64_buf: base64_buf,
+    import_bytes_deal: bytes_deal,
+    import_code_convert: code_convert,
+    import_parse_ack: parse_ack,
+    base64_buf_1: base64_buf,
+    bytes_deal_1: bytes_deal,
+    code_convert_1: code_convert,
+    parse_ack_1: parse_ack,
+    parse_ack: parse_ack.parse_ack_ex,
+    ledSdk: {
+      ...parse_data_module,
+      parse_ack_ex: parse_ack.parse_ack_ex
+    }
   };
+
+  // Add parse_data_module functions to tlvBridge
+  for (const [key, fn] of Object.entries(parse_data_module)) {
+    tlvBridge[key] = fn;
+  }
+
+  // Export for CommonJS
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = tlvBridge;
+  }
+  
+  // Export for ES modules
+  if (typeof exports !== 'undefined') {
+    Object.assign(exports, tlvBridge);
+  }
+  
+  // For React Native global access
+  if (typeof global !== 'undefined') {
+    global.tlvBridge = tlvBridge;
+  }
 })();

@@ -24,6 +24,7 @@ import {
   buildImageCommand,
   buildGifCommand,
   parseTLVHexNotification,
+  testTLVBridge,
 } from './utils/tlvCommands';
 import {
   convertToBmp24,
@@ -46,7 +47,14 @@ export default function App() {
     initializeApp();
     
     return () => {
-      BLEService.cleanup();
+      // Add timeout to prevent TurboModule timeout
+      setTimeout(() => {
+        try {
+          BLEService.cleanup();
+        } catch (error) {
+          console.warn('App cleanup error:', error);
+        }
+      }, 100);
     };
   }, []);
 
@@ -58,6 +66,14 @@ export default function App() {
       const bridgeInitialized = initializeTLVBridge();
       if (!bridgeInitialized) {
         setStatus('Warning: TLV Bridge initialization failed');
+      } else {
+        // Test TLV bridge functionality
+        const testResult = testTLVBridge();
+        if (testResult) {
+          console.log('TLV Bridge test passed');
+        } else {
+          console.warn('TLV Bridge test failed');
+        }
       }
       
       // Initialize BLE Manager
@@ -208,26 +224,34 @@ export default function App() {
       }
 
       const imageUri = result.assets[0].uri;
-      setPreviewImage(imageUri);
       setStatus('Processing image...');
 
-      // Read image as base64
-      const base64Data = await readFileAsBase64(imageUri);
-      
       // Check if it's a GIF
       const isGifImage = imageUri.toLowerCase().endsWith('.gif');
       
       let cmd;
+      let gifBase64 = null;
+      
       if (isGifImage) {
         setStatus('Sending GIF...');
+        // Only read base64 for GIFs
+        const base64Data = await readFileAsBase64(imageUri);
+        gifBase64 = base64Data;
         cmd = buildGifCommand(base64Data, lastProgramId);
+        // For GIFs, use original image for preview
+        setPreviewImage(imageUri);
       } else {
         setStatus('Converting and sending image...');
+        // For images, convertToBmp24 handles everything internally
+        // No need to read base64 separately - it's faster this way
         const processedImage = await convertToBmp24(imageUri);
         cmd = buildImageCommand(processedImage.base64, lastProgramId);
+        // Use corrected preview URI (reverse-scrambled) for display
+        // This shows the image as it should look, not as it's encoded
+        setPreviewImage(processedImage.previewUri || imageUri);
       }
 
-      await sendJsonCommand(cmd, isGifImage ? base64Data : null);
+      await sendJsonCommand(cmd, gifBase64);
       
       setLastProgramId(lastProgramId + 1);
       setStatus(`${isGifImage ? 'GIF' : 'Image'} sent successfully! Program ID: ${lastProgramId}`);

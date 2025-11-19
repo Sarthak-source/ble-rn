@@ -1,8 +1,5 @@
-import BleManager from 'react-native-ble-manager';
-import { NativeModules, NativeEventEmitter, Platform, PermissionsAndroid } from 'react-native';
-
-const BleManagerModule = NativeModules.BleManager;
-const bleManagerEmitter = new NativeEventEmitter(BleManagerModule);
+import { BleManager, State } from 'react-native-ble-plx';
+import { Platform, PermissionsAndroid } from 'react-native';
 
 class BLEService {
   constructor() {
@@ -11,28 +8,38 @@ class BLEService {
     this.notifyCharacteristic = null;
     this.listeners = [];
     this.isInitialized = false;
+    this.bleManager = new BleManager();
   }
 
   async initialize() {
     if (this.isInitialized) return;
     
     try {
-      await BleManager.start({ showAlert: false });
+      // Check if BLE is available
+      const state = await this.bleManager.state();
+      if (state !== State.PoweredOn) {
+        throw new Error(`Bluetooth is not powered on. Current state: ${state}`);
+      }
+      
       this.isInitialized = true;
       console.log('BLE Manager initialized');
       
       // Set up listeners
       this.listeners.push(
-        bleManagerEmitter.addListener('BleManagerDiscoverPeripheral', this.handleDiscoverPeripheral),
-        bleManagerEmitter.addListener('BleManagerStopScan', this.handleStopScan),
-        bleManagerEmitter.addListener('BleManagerDisconnectPeripheral', this.handleDisconnect),
-        bleManagerEmitter.addListener('BleManagerDidUpdateValueForCharacteristic', this.handleNotification)
+        this.bleManager.onStateChange(this.handleStateChange, true)
       );
     } catch (error) {
       console.error('BLE initialization error:', error);
       throw error;
     }
   }
+
+  handleStateChange = (state) => {
+    console.log('BLE state changed:', state);
+    if (state === State.PoweredOff) {
+      this.isInitialized = false;
+    }
+  };
 
   async requestPermissions() {
     if (Platform.OS === 'android') {
@@ -57,22 +64,6 @@ class BLEService {
     return true; // iOS handles permissions automatically
   }
 
-  handleDiscoverPeripheral = (peripheral) => {
-    console.log('Discovered peripheral:', peripheral.name || peripheral.id);
-  };
-
-  handleStopScan = () => {
-    console.log('Scan stopped');
-  };
-
-  handleDisconnect = ({ peripheral }) => {
-    console.log('Peripheral disconnected:', peripheral);
-    if (this.device && this.device.id === peripheral) {
-      this.device = null;
-      this.writeCharacteristic = null;
-      this.notifyCharacteristic = null;
-    }
-  };
 
   handleNotification = ({ value, peripheral, characteristic, service }) => {
     // Convert value array to hex string
@@ -86,29 +77,35 @@ class BLEService {
 
   async scan(targetPrefixes = ['YS', 'LO', 'TL'], timeout = 5) {
     try {
-      await BleManager.scan([], timeout, false);
       console.log('Scanning for devices...');
       
       return new Promise((resolve, reject) => {
         const timeoutId = setTimeout(() => {
+          this.bleManager.stopDeviceScan();
           reject(new Error('Scan timeout - no matching device found'));
         }, timeout * 1000 + 1000);
 
-        const discoverListener = bleManagerEmitter.addListener(
-          'BleManagerDiscoverPeripheral',
-          (peripheral) => {
-            const name = peripheral.name || '';
+        this.bleManager.startDeviceScan(null, null, (error, device) => {
+          if (error) {
+            console.error('Scan error:', error);
+            clearTimeout(timeoutId);
+            this.bleManager.stopDeviceScan();
+            reject(error);
+            return;
+          }
+
+          if (device) {
+            const name = device.name || '';
             const matchesPrefix = targetPrefixes.some(prefix => name.startsWith(prefix));
             
             if (matchesPrefix) {
               console.log('Found matching device:', name);
               clearTimeout(timeoutId);
-              discoverListener.remove();
-              BleManager.stopScan();
-              resolve(peripheral);
+              this.bleManager.stopDeviceScan();
+              resolve(device);
             }
           }
-        );
+        });
       });
     } catch (error) {
       console.error('Scan error:', error);
@@ -116,47 +113,57 @@ class BLEService {
     }
   }
 
-  async connect(peripheral) {
+  async connect(device) {
     try {
-      console.log('Connecting to:', peripheral.name);
-      await BleManager.connect(peripheral.id);
-      this.device = peripheral;
+      console.log('Connecting to:', device.name);
+      const connectedDevice = await device.connect();
+      this.device = connectedDevice;
       
       // Wait a bit for connection to stabilize
       await new Promise(resolve => setTimeout(resolve, 900));
       
-      // Retrieve services
-      const peripheralInfo = await BleManager.retrieveServices(peripheral.id);
-      console.log('Retrieved services:', peripheralInfo);
+      // Discover services and characteristics
+      const deviceWithServices = await connectedDevice.discoverAllServicesAndCharacteristics();
+      console.log('Discovered services and characteristics');
       
       // Find write and notify characteristics
-      for (const service of peripheralInfo.services || []) {
-        for (const char of service.characteristics || []) {
-          const charUuid = char.characteristic.toLowerCase();
+      const services = await deviceWithServices.services();
+      
+      for (const service of services) {
+        const characteristics = await service.characteristics();
+        
+        for (const char of characteristics) {
+          const charUuid = char.uuid.toLowerCase();
           
           // Notify characteristic (FFF1 or FF01)
           if (charUuid.includes('fff1') || charUuid.includes('ff01')) {
             this.notifyCharacteristic = {
               service: service.uuid,
-              characteristic: char.characteristic,
+              characteristic: char.uuid,
             };
             
             // Start notifications
-            await BleManager.startNotification(
-              peripheral.id,
-              service.uuid,
-              char.characteristic
-            );
-            console.log('Notifications enabled for:', char.characteristic);
+            await char.monitor((error, characteristic) => {
+              if (error) {
+                console.error('Notification error:', error);
+                return;
+              }
+              if (characteristic && characteristic.value) {
+                const value = Array.from(characteristic.value);
+                const hexString = value.map(b => b.toString(16).padStart(2, '0')).join(' ');
+                this.handleNotification({ value, peripheral: device.id, characteristic: char.uuid, service: service.uuid });
+              }
+            });
+            console.log('Notifications enabled for:', char.uuid);
           }
           
           // Write characteristic (FFF2 or FF02)
           if (charUuid.includes('fff2') || charUuid.includes('ff02')) {
             this.writeCharacteristic = {
               service: service.uuid,
-              characteristic: char.characteristic,
+              characteristic: char.uuid,
             };
-            console.log('Write characteristic found:', char.characteristic);
+            console.log('Write characteristic found:', char.uuid);
           }
         }
       }
@@ -175,7 +182,7 @@ class BLEService {
   async disconnect() {
     if (this.device) {
       try {
-        await BleManager.disconnect(this.device.id);
+        await this.device.cancelConnection();
         this.device = null;
         this.writeCharacteristic = null;
         this.notifyCharacteristic = null;
@@ -194,13 +201,17 @@ class BLEService {
       // Ensure data is an array of numbers
       const dataArray = Array.isArray(data) ? data : Array.from(data);
       
-      await BleManager.write(
-        this.device.id,
-        this.writeCharacteristic.service,
-        this.writeCharacteristic.characteristic,
-        dataArray,
-        255 // max length for write without response
+      // Convert to base64 for react-native-ble-plx
+      const base64Data = Buffer.from(dataArray).toString('base64');
+      
+      const service = await this.device.services().then(services => 
+        services.find(s => s.uuid === this.writeCharacteristic.service)
       );
+      const characteristic = await service.characteristics().then(chars => 
+        chars.find(c => c.uuid === this.writeCharacteristic.characteristic)
+      );
+      
+      await characteristic.writeWithResponse(base64Data);
       
       console.log(`Wrote ${dataArray.length} bytes to device`);
     } catch (error) {
@@ -222,9 +233,31 @@ class BLEService {
   }
 
   cleanup() {
-    this.listeners.forEach(listener => listener.remove());
-    this.listeners = [];
-    this.disconnect();
+    try {
+      // Remove all listeners
+      this.listeners.forEach(listener => {
+        if (listener && typeof listener.remove === 'function') {
+          listener.remove();
+        }
+      });
+      this.listeners = [];
+      
+      // Disconnect from device
+      this.disconnect();
+      
+      // Destroy BLE manager with timeout
+      if (this.bleManager) {
+        setTimeout(() => {
+          try {
+            this.bleManager.destroy();
+          } catch (error) {
+            console.warn('BLE Manager destroy error:', error);
+          }
+        }, 100);
+      }
+    } catch (error) {
+      console.warn('BLE Service cleanup error:', error);
+    }
   }
 }
 
